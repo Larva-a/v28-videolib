@@ -163,6 +163,7 @@ static SDPInfo *parseSDP(NSString *sdp) {
     VTDecompressionSessionRef _vtSession;
 
     NSMutableData *_frameData;     // length-prefixed NALUs for current access unit
+    NSMutableData *_nalBuf;        // current NAL unit reassembly (raw bytes, no prefix)
 
     CVImageBufferRef _latestImage; // retained
     NSLock *_imageLock;
@@ -214,6 +215,7 @@ static void VTOutputCallback(void *refCon,
         _imageLock = [NSLock new];
         _stateLock = [NSLock new];
         _frameData = [NSMutableData data];
+        _nalBuf = [NSMutableData data];
     }
     return self;
 }
@@ -258,7 +260,7 @@ static void *RTSPThreadEntry(void *arg) {
         method, url, cseq, (extraHeaders ? extraHeaders : @"")];
     const char *s = req.UTF8String;
     ssize_t n = send(fd, s, strlen(s), 0);
-    V28Log("RTSP send %@ cseq=%d bytes=%zd\n", method, cseq, n);
+    V28Log("RTSP send %s cseq=%d bytes=%zd\n", method.UTF8String, cseq, n);
 }
 
 - (void)rtspMain {
@@ -446,7 +448,6 @@ static void *RTSPThreadEntry(void *arg) {
 
 - (void)handleRTPPacket:(unsigned char *)pkt length:(int)len {
     if (len < 12) return;
-    int pt = pkt[1] & 0x7f;
     int marker = (pkt[1] >> 7) & 0x01;
 
     // RTP header length + CSRC + extension
@@ -464,51 +465,48 @@ static void *RTSPThreadEntry(void *arg) {
     if (payloadLen < 1) return;
 
     uint8_t nalType = payload[0] & 0x1f;
-    BOOL flush = NO;
 
     if (nalType == 28) {
-        // FU-A
+        // FU-A: fragments of ONE NALU. Accumulate raw bytes with NO length
+        // prefix, then emit ONE 4-byte prefix when the NALU completes.
+        // (Emitting a prefix per fragment produces malformed data -> VT -12909.)
         if (payloadLen < 2) return;
         uint8_t fuHeader = payload[1];
         uint8_t realType = fuHeader & 0x1f;
         BOOL start = (fuHeader & 0x80) != 0;
+        BOOL end   = (fuHeader & 0x40) != 0;
         uint8_t reconstructed = (payload[0] & 0xe0) | realType;
         if (start) {
-            [_frameData setLength:0];
-            [self appendLengthPrefixed:&reconstructed length:1];
+            [_nalBuf setLength:0];
+            [_nalBuf appendBytes:&reconstructed length:1];
         }
-        if (_frameData.length > 0) {
-            [self appendLengthPrefixed:(payload + 2) length:(payloadLen - 2)];
+        if (_nalBuf.length > 0 && payloadLen > 2) {
+            [_nalBuf appendBytes:(payload + 2) length:(payloadLen - 2)];
         }
-        if ((fuHeader & 0x40) || marker) flush = YES;
+        if (end && _nalBuf.length > 1) {
+            [self appendLengthPrefixed:_nalBuf.bytes length:_nalBuf.length];
+            [_nalBuf setLength:0];
+        }
+        if (marker && _frameData.length > 0) [self decodeAccessUnit];
     } else if (nalType == 24) {
-        // STAP-A aggregation
-        [_frameData setLength:0];
+        // STAP-A aggregation: each contained NAL is a complete NALU -> own prefix.
         int pos = 1;
         while (pos + 2 <= payloadLen) {
             int nalLen = (payload[pos] << 8) | payload[pos+1];
             pos += 2;
             if (nalLen <= 0 || pos + nalLen > payloadLen) break;
-            [self appendLengthPrefixed:(payload + pos) length:nalLen];
+            uint8_t innerType = payload[pos] & 0x1f;
+            if (innerType != 7 && innerType != 8) { // skip in-band SPS/PPS
+                [self appendLengthPrefixed:(payload + pos) length:nalLen];
+            }
             pos += nalLen;
         }
-        flush = YES;
+        if (marker && _frameData.length > 0) [self decodeAccessUnit];
     } else {
-        // Single NALU (SPS/PPS/IDR/slice)
-        if (nalType == 7 || nalType == 8) {
-            // Parameter sets: skip, we already fed them to format description
-            return;
-        }
-        if (_frameData.length == 0) {
-            [self appendLengthPrefixed:payload length:payloadLen];
-        } else {
-            [self appendLengthPrefixed:payload length:payloadLen];
-        }
-        if (marker) flush = YES;
-    }
-
-    if (flush && _frameData.length > 0) {
-        [self decodeAccessUnit];
+        // Single complete NALU (IDR/slice). SPS/PPS already in format desc.
+        if (nalType == 7 || nalType == 8) return;
+        [self appendLengthPrefixed:payload length:payloadLen];
+        if (marker && _frameData.length > 0) [self decodeAccessUnit];
     }
 }
 
